@@ -10,28 +10,76 @@ from bs4 import BeautifulSoup
 
 TOKEN = os.environ["BOT_TOKEN"]
 CHANNEL = os.environ["CHANNEL_ID"]
+PITCH_KEY = os.environ.get("PITCHAPI_KEY", "")
 
 SITEMAP = "https://fondoruso.ru/sitemap.xml"
+PITCH_API = "https://api.pitchapi.dev/v1"
 DB_FILE = "published.json"
 
 MOSCOW = timezone(timedelta(hours=3))
+FOOTER = "\n\n⚽ REAL MADRID NEWS"
+
+session = requests.Session()
+session.headers.update({"User-Agent": "Mozilla/5.0"})
 
 
 def load_db():
     try:
         with open(DB_FILE, "r") as f:
-            return set(json.load(f))
+            data = json.load(f)
+            return data
     except:
-        return set()
+        return {
+            "news": [],
+            "events": [],
+            "lineups": []
+        }
 
 
 def save_db(data):
     with open(DB_FILE, "w") as f:
-        json.dump(list(data), f)
+        json.dump(data, f, ensure_ascii=False)
 
+
+def telegram_message(text):
+    url = f"https://api.telegram.org/bot{TOKEN}/sendMessage"
+
+    response = requests.post(
+        url,
+        data={
+            "chat_id": CHANNEL,
+            "text": text[:4000],
+            "parse_mode": "HTML"
+        },
+        timeout=30
+    )
+
+    response.raise_for_status()
+
+
+def telegram_photo(photo, caption):
+    url = f"https://api.telegram.org/bot{TOKEN}/sendPhoto"
+
+    response = requests.post(
+        url,
+        data={
+            "chat_id": CHANNEL,
+            "photo": photo,
+            "caption": caption[:1024],
+            "parse_mode": "HTML"
+        },
+        timeout=40
+    )
+
+    response.raise_for_status()
+
+
+# -------------------------
+# НОВОСТИ FONDORUSO
+# -------------------------
 
 def get_news():
-    response = requests.get(SITEMAP, timeout=30)
+    response = session.get(SITEMAP, timeout=30)
     response.raise_for_status()
 
     root = ET.fromstring(response.content)
@@ -79,12 +127,7 @@ def get_news():
 
 
 def get_article(url):
-    response = requests.get(
-        url,
-        headers={"User-Agent": "Mozilla/5.0"},
-        timeout=30
-    )
-
+    response = session.get(url, timeout=30)
     response.raise_for_status()
 
     soup = BeautifulSoup(response.text, "html.parser")
@@ -119,9 +162,7 @@ def get_article(url):
     return title, text, photo
 
 
-def send_news(title, text, photo):
-    api = f"https://api.telegram.org/bot{TOKEN}/"
-
+def publish_news(title, text, photo):
     title = html.escape(title)
     text = html.escape(text)
 
@@ -130,64 +171,363 @@ def send_news(title, text, photo):
     if text:
         message += f"\n\n{text}"
 
+    message += FOOTER
+
     if photo:
-        result = requests.post(
-            api + "sendPhoto",
-            data={
-                "chat_id": CHANNEL,
-                "photo": photo,
-                "caption": message[:1024],
-                "parse_mode": "HTML"
-            },
-            timeout=40
-        )
-
-        if result.ok:
+        try:
+            telegram_photo(photo, message)
             return
+        except Exception as error:
+            print("Ошибка фото:", error)
 
-    result = requests.post(
-        api + "sendMessage",
-        data={
-            "chat_id": CHANNEL,
-            "text": message[:4000],
-            "parse_mode": "HTML"
-        },
-        timeout=40
+    telegram_message(message)
+
+
+def process_news(db):
+    try:
+        news = get_news()
+
+        print("Новостей найдено:", len(news))
+
+        for url in news:
+            if url in db["news"]:
+                continue
+
+            try:
+                article = get_article(url)
+
+                if not article:
+                    continue
+
+                title, text, photo = article
+
+                # Только новости о Реал Мадрид
+                content = (title + " " + text).lower()
+
+                keywords = [
+                    "реал мадрид",
+                    "real madrid",
+                    "сливочн",
+                    "королевский клуб",
+                    "мадридск"
+                ]
+
+                if not any(word in content for word in keywords):
+                    continue
+
+                publish_news(title, text, photo)
+
+                db["news"].append(url)
+                save_db(db)
+
+                print("Новость опубликована:", title)
+
+                time.sleep(3)
+
+            except Exception as error:
+                print("Ошибка новости:", error)
+
+    except Exception as error:
+        print("Ошибка FondoRuso:", error)
+
+
+# -------------------------
+# PITCHAPI
+# -------------------------
+
+def pitch_get(path, params=None):
+    if not PITCH_KEY:
+        print("Нет PITCHAPI_KEY")
+        return None
+
+    response = session.get(
+        PITCH_API + path,
+        headers={"X-API-KEY": PITCH_KEY},
+        params=params,
+        timeout=30
     )
 
-    result.raise_for_status()
+    response.raise_for_status()
+
+    result = response.json()
+
+    if "error" in result:
+        print("PitchAPI:", result["error"])
+        return None
+
+    return result.get("data", result)
+
+
+def get_matches():
+    matches = {}
+
+    today = datetime.now(timezone.utc).date()
+
+    for offset in [-1, 0, 1]:
+        day = today + timedelta(days=offset)
+
+        try:
+            result = pitch_get(
+                "/date/" + day.isoformat(),
+                {"status": "all"}
+            )
+
+            if not result:
+                continue
+
+            items = result.get("matches", [])
+
+            for match in items:
+                home = match.get("home_team", {})
+                away = match.get("away_team", {})
+
+                home_name = home.get("name", "")
+                away_name = away.get("name", "")
+
+                if (
+                    "real madrid" in home_name.lower()
+                    or "real madrid" in away_name.lower()
+                ):
+                    match_id = match.get("id")
+
+                    if match_id:
+                        matches[match_id] = match
+
+        except Exception as error:
+            print("Ошибка поиска матчей:", error)
+
+    return matches
+
+
+def get_event_name(event):
+    return (
+        event.get("type")
+        or event.get("event_type")
+        or event.get("kind")
+        or ""
+    ).lower()
+
+
+def get_player_name(player):
+    if isinstance(player, dict):
+        return (
+            player.get("name")
+            or player.get("player_name")
+            or "Неизвестный игрок"
+        )
+
+    return str(player or "Неизвестный игрок")
+
+
+def get_minute(event):
+    minute = event.get("minute", "")
+
+    if minute:
+        return f"{minute}'"
+
+    return ""
+
+
+def event_text(event, match):
+    kind = get_event_name(event)
+
+    player = get_player_name(
+        event.get("player")
+    )
+
+    minute = get_minute(event)
+
+    home = match.get("home_team", {}).get("name", "")
+    away = match.get("away_team", {}).get("name", "")
+
+    home_score = match.get("score_home", "")
+    away_score = match.get("score_away", "")
+
+    score = ""
+
+    if home_score is not None and away_score is not None:
+        score = f"\nСчёт: {home_score}:{away_score}"
+
+    if kind == "goal":
+        message = f"⚽ <b>ГОЛ! РЕАЛ МАДРИД!</b>\n\n{player}"
+
+    elif kind == "yellowcard":
+        message = f"🟨 <b>ЖЁЛТАЯ КАРТОЧКА</b>\n\n{player}"
+
+    elif kind == "redcard":
+        message = f"🟥 <b>КРАСНАЯ КАРТОЧКА</b>\n\n{player}"
+
+    elif kind == "substitution":
+        incoming = get_player_name(
+            event.get("sub_in_player")
+        )
+
+        message = (
+            "🔄 <b>ЗАМЕНА</b>\n\n"
+            f"Уходит: {player}\n"
+            f"Выходит: {incoming}"
+        )
+
+    elif kind == "penalty":
+        message = f"⚽ <b>ПЕНАЛЬТИ</b>\n\n{player}"
+
+    else:
+        return None
+
+    if minute:
+        message += f"\n\n⏱ Минута: {minute}"
+
+    message += score
+    message += FOOTER
+
+    return message
+
+
+def process_events(db, match_id, match):
+    result = pitch_get(
+        f"/matches/{match_id}/events"
+    )
+
+    if not result:
+        return
+
+    events = result.get("events", [])
+
+    for event in events:
+        kind = get_event_name(event)
+
+        if kind not in [
+            "goal",
+            "yellowcard",
+            "redcard",
+            "substitution",
+            "penalty"
+        ]:
+            continue
+
+        event_id = json.dumps(
+            event,
+            sort_keys=True,
+            ensure_ascii=False
+        )
+
+        unique_id = match_id + event_id
+
+        if unique_id in db["events"]:
+            continue
+
+        message = event_text(event, match)
+
+        if not message:
+            continue
+
+        telegram_message(message)
+
+        db["events"].append(unique_id)
+        save_db(db)
+
+        print("Событие опубликовано:", kind)
+
+        time.sleep(2)
+
+
+# -------------------------
+# СОСТАВЫ
+# -------------------------
+
+def process_lineups(db, match_id, match):
+    result = pitch_get(
+        f"/matches/{match_id}/lineups"
+    )
+
+    if not result:
+        return
+
+    sides = result.get("sides", [])
+
+    if isinstance(sides, dict):
+        sides = list(sides.values())
+
+    for side in sides:
+        if not side.get("confirmed", False):
+            continue
+
+        team = side.get("team", {})
+        team_name = team.get("name", "")
+
+        if "real madrid" not in team_name.lower():
+            continue
+
+        lineup_id = match_id + team_name
+
+        if lineup_id in db["lineups"]:
+            continue
+
+        players = side.get("starters", [])
+
+        names = []
+
+        for player in players:
+            names.append(
+                get_player_name(player)
+            )
+
+        if not names:
+            continue
+
+        message = (
+            "📋 <b>СТАРТОВЫЙ СОСТАВ РЕАЛ МАДРИД</b>\n\n"
+            + "\n".join(
+                f"• {html.escape(name)}"
+                for name in names
+            )
+            + FOOTER
+        )
+
+        telegram_message(message)
+
+        db["lineups"].append(lineup_id)
+        save_db(db)
+
+        print("Состав опубликован")
+
+
+# -------------------------
+# ЗАПУСК
+# -------------------------
+
+def process_live(db):
+    if not PITCH_KEY:
+        print("Live отключён: нет API-ключа")
+        return
+
+    matches = get_matches()
+
+    print("Матчей Реала найдено:", len(matches))
+
+    for match_id, match in matches.items():
+
+        try:
+            process_events(db, match_id, match)
+
+            process_lineups(db, match_id, match)
+
+        except Exception as error:
+            print("Ошибка live:", error)
 
 
 def main():
-    published = load_db()
-    news = get_news()
+    db = load_db()
 
-    print("Новых публикаций за 24 часа:", len(news))
+    for key in ["news", "events", "lineups"]:
+        if key not in db:
+            db[key] = []
 
-    for url in news:
+    process_news(db)
 
-        if url in published:
-            continue
+    process_live(db)
 
-        try:
-            article = get_article(url)
-
-            if not article:
-                continue
-
-            title, text, photo = article
-
-            send_news(title, text, photo)
-
-            published.add(url)
-            save_db(published)
-
-            print("Опубликовано:", title)
-
-            time.sleep(3)
-
-        except Exception as error:
-            print("Ошибка:", error)
+    save_db(db)
 
 
 if __name__ == "__main__":
