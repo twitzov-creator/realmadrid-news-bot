@@ -1,9 +1,11 @@
 import os
+import json
+import time
+import html
 import requests
 import xml.etree.ElementTree as ET
-import json
-import re
-import time
+
+from datetime import datetime, timedelta, timezone
 from bs4 import BeautifulSoup
 
 TOKEN = os.environ["BOT_TOKEN"]
@@ -12,6 +14,9 @@ CHANNEL = os.environ["CHANNEL_ID"]
 SITEMAP = "https://fondoruso.ru/sitemap.xml"
 DB_FILE = "published.json"
 
+MOSCOW = timezone(timedelta(hours=3))
+
+
 def load_db():
     try:
         with open(DB_FILE, "r") as f:
@@ -19,48 +24,111 @@ def load_db():
     except:
         return set()
 
+
 def save_db(data):
     with open(DB_FILE, "w") as f:
         json.dump(list(data), f)
+
 
 def get_news():
     response = requests.get(SITEMAP, timeout=30)
     response.raise_for_status()
 
     root = ET.fromstring(response.content)
-    urls = []
 
-    for loc in root.iter():
-        if loc.tag.endswith("loc") and loc.text:
-            if "/news/" in loc.text:
-                urls.append(loc.text.strip())
+    news = []
+    now = datetime.now(MOSCOW)
+    limit = now - timedelta(hours=24)
 
-    return urls
+    for item in root:
+        url = None
+        date = None
+
+        for child in item:
+            if child.tag.endswith("loc"):
+                url = child.text
+
+            if child.tag.endswith("lastmod"):
+                date = child.text
+
+        if not url or "/news/" not in url:
+            continue
+
+        if not date:
+            continue
+
+        try:
+            published = datetime.fromisoformat(
+                date.replace("Z", "+00:00")
+            )
+
+            if published.tzinfo is None:
+                published = published.replace(tzinfo=MOSCOW)
+
+            published = published.astimezone(MOSCOW)
+
+            if published >= limit:
+                news.append((published, url.strip()))
+
+        except:
+            continue
+
+    news.sort(key=lambda x: x[0])
+
+    return [url for date, url in news]
+
 
 def get_article(url):
-    response = requests.get(url, timeout=30)
+    response = requests.get(
+        url,
+        headers={"User-Agent": "Mozilla/5.0"},
+        timeout=30
+    )
+
     response.raise_for_status()
 
     soup = BeautifulSoup(response.text, "html.parser")
 
     title = soup.find("h1")
-    title = title.get_text(" ", strip=True) if title else ""
-
-    description = soup.find("meta", property="og:description")
-    text = description.get("content", "") if description else ""
-
-    image = soup.find("meta", property="og:image")
-    photo = image.get("content", "") if image else ""
 
     if not title:
         return None
 
+    title = title.get_text(" ", strip=True)
+
+    description = soup.find(
+        "meta",
+        property="og:description"
+    )
+
+    text = ""
+
+    if description:
+        text = description.get("content", "")
+
+    image = soup.find(
+        "meta",
+        property="og:image"
+    )
+
+    photo = ""
+
+    if image:
+        photo = image.get("content", "")
+
     return title, text, photo
 
-def send_news(title, text, photo):
-    message = f"⚽ <b>{title}</b>\n\n{text}"
 
+def send_news(title, text, photo):
     api = f"https://api.telegram.org/bot{TOKEN}/"
+
+    title = html.escape(title)
+    text = html.escape(text)
+
+    message = f"⚽ <b>{title}</b>"
+
+    if text:
+        message += f"\n\n{text}"
 
     if photo:
         result = requests.post(
@@ -71,44 +139,56 @@ def send_news(title, text, photo):
                 "caption": message[:1024],
                 "parse_mode": "HTML"
             },
-            timeout=30
+            timeout=40
         )
-    else:
-        result = requests.post(
-            api + "sendMessage",
-            data={
-                "chat_id": CHANNEL,
-                "text": message[:4000],
-                "parse_mode": "HTML"
-            },
-            timeout=30
-        )
+
+        if result.ok:
+            return
+
+    result = requests.post(
+        api + "sendMessage",
+        data={
+            "chat_id": CHANNEL,
+            "text": message[:4000],
+            "parse_mode": "HTML"
+        },
+        timeout=40
+    )
 
     result.raise_for_status()
 
-published = load_db()
-news = get_news()
 
-for url in reversed(news):
-    if url in published:
-        continue
+def main():
+    published = load_db()
+    news = get_news()
 
-    try:
-        article = get_article(url)
+    print("Новых публикаций за 24 часа:", len(news))
 
-        if not article:
+    for url in news:
+
+        if url in published:
             continue
 
-        title, text, photo = article
+        try:
+            article = get_article(url)
 
-        send_news(title, text, photo)
+            if not article:
+                continue
 
-        published.add(url)
-        save_db(published)
+            title, text, photo = article
 
-        time.sleep(2)
+            send_news(title, text, photo)
 
-    except Exception as error:
-        print("Ошибка:", url, error)
+            published.add(url)
+            save_db(published)
 
-print("Проверка завершена")
+            print("Опубликовано:", title)
+
+            time.sleep(3)
+
+        except Exception as error:
+            print("Ошибка:", error)
+
+
+if __name__ == "__main__":
+    main()
